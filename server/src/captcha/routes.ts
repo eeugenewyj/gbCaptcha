@@ -1,32 +1,51 @@
-import { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
-import { z } from "zod";
-import { generateChallenge, verifyChallenge } from "./challenge.js";
+import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from "fastify";
+import { captchaService, CaptchaService, MAX_COORDINATE, MAX_POINTS, type MovementPoint } from "./challenge.js";
 
-const MovementPoint = z.object({
-  x: z.number(),
-  y: z.number(),
-  t: z.number().int().nonnegative(),
-});
+interface VerifyBody { challengeId: string; movements: MovementPoint[] }
 
-const captchaRoutes: FastifyPluginAsyncZod = async (app) => {
-  app.get("/captcha/challenge", async () => generateChallenge());
+const captchaRoutes: FastifyPluginAsync<{ service?: CaptchaService; cleanupIntervalMs?: number }> = async (app, options) => {
+  const service = options.service ?? captchaService;
+  const cleanup = setInterval(() => service.prune(), options.cleanupIntervalMs ?? 5000);
+  cleanup.unref();
+  app.addHook("onClose", async () => clearInterval(cleanup));
+  app.addHook("onSend", async (_req, reply) => { reply.header("Cache-Control", "no-store"); });
 
-  app.post("/captcha/verify", {
+  const limit = (kind: "challenge" | "verify") => async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!service.allowRequest(req.ip, kind)) {
+      return reply.header("Retry-After", "60").status(429).send({ error: "Too many attempts. Try again in a minute." });
+    }
+  };
+
+  app.get("/captcha/challenge", { onRequest: limit("challenge") }, async (req, reply) => {
+    const challenge = service.generateChallenge(req.ip);
+    if (!challenge) return reply.status(503).send({ error: "Service busy. Try again shortly." });
+    return challenge;
+  });
+
+  app.post<{ Body: VerifyBody }>("/captcha/verify", {
+    onRequest: limit("verify"),
     schema: {
-      body: z.object({
-        challengeId: z.string().min(1),
-        velocityX: z.number(),
-        velocityY: z.number(),
-        movements: z.array(MovementPoint).min(5),
-      }),
+      body: {
+        type: "object", additionalProperties: false, required: ["challengeId", "movements"],
+        properties: {
+          challengeId: { type: "string", pattern: "^[a-f0-9]{32}$" },
+          movements: {
+            type: "array", minItems: 5, maxItems: MAX_POINTS,
+            items: {
+              type: "object", additionalProperties: false, required: ["x", "y", "t"],
+              properties: {
+                x: { type: "number", minimum: -MAX_COORDINATE, maximum: MAX_COORDINATE },
+                y: { type: "number", minimum: -MAX_COORDINATE, maximum: MAX_COORDINATE },
+                t: { type: "integer", minimum: 0, maximum: 5000 },
+              },
+            },
+          },
+        },
+      },
     },
   }, async (req, reply) => {
-    const { challengeId, velocityX, velocityY, movements } = req.body as {
-      challengeId: string; velocityX: number; velocityY: number;
-      movements: Array<{ x: number; y: number; t: number }>;
-    };
-    const result = verifyChallenge(challengeId, velocityX, velocityY, req.ip, movements);
-    if (!result.ok) return reply.status(400).send({ error: "Verification failed" });
+    const result = service.verifyChallenge(req.body.challengeId, req.ip, req.body.movements);
+    if (!result.ok) return reply.status(400).send({ error: "Verification failed. Please try a new challenge." });
     return { captchaToken: result.captchaToken };
   });
 };

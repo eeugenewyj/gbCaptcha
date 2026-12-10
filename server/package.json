@@ -6,12 +6,11 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "test": "tsx --test test/challenge.test.ts test/routes.test.ts"
   },
   "dependencies": {
-    "fastify": "^5.8.5",
-    "fastify-type-provider-zod": "4.0.2",
-    "zod": "3.25.76"
+    "fastify": "^5.12.8"
   },
   "devDependencies": {
     "@types/node": "20.12.7",

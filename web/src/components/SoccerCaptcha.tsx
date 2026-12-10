@@ -1,4 +1,5 @@
 import { useRef, useEffect, useCallback, useState } from "react";
+import { useDragTrace, useVerification, type CaptchaStatus } from "./captchaInteraction.js";
 
 const BASE_W = 500;
 const BASE_H = 320;
@@ -19,7 +20,7 @@ export interface SoccerChallenge {
   goalY: number;
 }
 
-type Status = "loading" | "ready" | "shooting" | "scored" | "missed" | "error";
+type Status = CaptchaStatus;
 
 function toBaseCoords(canvas: HTMLCanvasElement, clientX: number, clientY: number, scale: number): Vec2 {
   const r = canvas.getBoundingClientRect();
@@ -48,16 +49,15 @@ export function SoccerCaptcha({
   const challengeRef = useRef(challenge);
   const ballPos = useRef<Vec2>({ x: challenge.ballX, y: challenge.ballY });
   const ballVel = useRef<Vec2>({ x: 0, y: 0 });
-  const initVel = useRef<Vec2>({ x: 0, y: 0 });
   const dragActive = useRef(false);
   const dragPull = useRef<Vec2>({ x: 0, y: 0 });
-  const dragStartTime = useRef(0);
-  const movements = useRef<Array<{ x: number; y: number; t: number }>>([]);
+  const { points: movements, start: startTrace, move: moveTrace, finish: finishTrace, reset: resetTrace } = useDragTrace();
   const animId = useRef(0);
   const statusRef = useRef<Status>("loading");
   const scaleRef = useRef(1);
 
   const [status, setStatus] = useState<Status>("loading");
+  const [dragError, setDragError] = useState("");
 
   const setStatusBoth = useCallback((s: Status) => {
     statusRef.current = s;
@@ -188,6 +188,8 @@ export function SoccerCaptcha({
     }
   }, []);
 
+  const { verify, error: verificationError } = useVerification(onSolved, setStatusBoth, draw);
+
   const animate = useCallback(() => {
     if (statusRef.current !== "shooting") return;
     const ch = challengeRef.current;
@@ -207,16 +209,7 @@ export function SoccerCaptcha({
       if (crossY >= ch.goalY && crossY <= ch.goalY + GOAL_HEIGHT) {
         ballPos.current.x = ch.goalX;
         ballPos.current.y = crossY;
-        setStatusBoth("scored");
-        draw();
-        fetch("/api/captcha/verify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ challengeId: ch.challengeId, velocityX: initVel.current.x, velocityY: initVel.current.y, movements: movements.current }),
-        })
-          .then(r => r.json())
-          .then((data: { captchaToken?: string }) => { if (data.captchaToken) onSolved(data.captchaToken); })
-          .catch(console.error);
+        void verify(ch.challengeId, movements.current);
         return;
       } else {
         setStatusBoth("missed");
@@ -233,7 +226,7 @@ export function SoccerCaptcha({
 
     draw();
     animId.current = requestAnimationFrame(animate);
-  }, [draw, onSolved, setStatusBoth]);
+  }, [draw, verify, movements, setStatusBoth]);
 
   // Keep challengeRef in sync and reset ball position on new challenge
   useEffect(() => {
@@ -243,12 +236,13 @@ export function SoccerCaptcha({
     ballVel.current = { x: 0, y: 0 };
     dragActive.current = false;
     dragPull.current = { x: 0, y: 0 };
-    movements.current = [];
+    resetTrace();
+    setDragError("");
     if (statusRef.current !== "loading") {
       setStatusBoth("ready");
       draw();
     }
-  }, [challenge, draw, setStatusBoth]);
+  }, [challenge, draw, resetTrace, setStatusBoth]);
 
   useEffect(() => {
     let loaded = 0;
@@ -291,52 +285,63 @@ export function SoccerCaptcha({
     if (Math.hypot(pos.x - ballPos.current.x, pos.y - ballPos.current.y) <= BALL_RADIUS + 12) {
       dragActive.current = true;
       dragPull.current = { x: 0, y: 0 };
-      dragStartTime.current = Date.now();
-      movements.current = [];
+      startTrace(pos);
+      setDragError("");
     }
-  }, []);
+  }, [startTrace]);
 
   const handleDragMove = useCallback((clientX: number, clientY: number) => {
     if (!dragActive.current || statusRef.current !== "ready") return;
     const pos = toBaseCoords(canvasRef.current!, clientX, clientY, scaleRef.current);
     dragPull.current = clampPull({ x: pos.x - ballPos.current.x, y: pos.y - ballPos.current.y });
-    const t = Date.now() - dragStartTime.current;
-    const last = movements.current[movements.current.length - 1];
-    if (!last || t - last.t > 50) {
-      movements.current.push({ x: pos.x, y: pos.y, t });
-    }
+    moveTrace({ x: ballPos.current.x + dragPull.current.x, y: ballPos.current.y + dragPull.current.y });
     draw();
-  }, [draw]);
+  }, [draw, moveTrace]);
 
   const handleDragEnd = useCallback(() => {
     if (!dragActive.current || statusRef.current !== "ready") return;
+    const validTrace = finishTrace();
     const pull = dragPull.current;
+    if (!validTrace) {
+      dragActive.current = false;
+      setDragError("Aim for at least 0.2 seconds and release within 5 seconds.");
+      draw();
+      return;
+    }
     if (Math.hypot(pull.x, pull.y) < 6) { dragActive.current = false; draw(); return; }
     const vx = -pull.x * VEL_SCALE;
     const vy = -pull.y * VEL_SCALE;
-    initVel.current = { x: vx, y: vy };
     ballVel.current = { x: vx, y: vy };
     dragActive.current = false;
     setStatusBoth("shooting");
     cancelAnimationFrame(animId.current);
     animId.current = requestAnimationFrame(animate);
-  }, [animate, draw, setStatusBoth]);
+  }, [animate, draw, finishTrace, setStatusBoth]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onMouseDown = (e: MouseEvent) => handleDragStart(e.clientX, e.clientY);
     const onMouseMove = (e: MouseEvent) => handleDragMove(e.clientX, e.clientY);
-    const onMouseUp = () => handleDragEnd();
+    const onMouseUp = (e: MouseEvent) => { handleDragMove(e.clientX, e.clientY); handleDragEnd(); };
     const onTouchStart = (e: TouchEvent) => { e.preventDefault(); handleDragStart(e.touches[0].clientX, e.touches[0].clientY); };
     const onTouchMove = (e: TouchEvent) => { e.preventDefault(); handleDragMove(e.touches[0].clientX, e.touches[0].clientY); };
-    const onTouchEnd = (e: TouchEvent) => { e.preventDefault(); handleDragEnd(); };
+    const onTouchEnd = (e: TouchEvent) => {
+      e.preventDefault();
+      const touch = e.changedTouches[0];
+      if (touch) handleDragMove(touch.clientX, touch.clientY);
+      handleDragEnd();
+    };
+    const onTouchCancel = () => {
+      dragActive.current = false; resetTrace(); draw();
+    };
     canvas.addEventListener("mousedown", onMouseDown);
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
     canvas.addEventListener("touchstart", onTouchStart, { passive: false });
     canvas.addEventListener("touchmove", onTouchMove, { passive: false });
     canvas.addEventListener("touchend", onTouchEnd, { passive: false });
+    canvas.addEventListener("touchcancel", onTouchCancel);
     return () => {
       canvas.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("mousemove", onMouseMove);
@@ -344,8 +349,9 @@ export function SoccerCaptcha({
       canvas.removeEventListener("touchstart", onTouchStart);
       canvas.removeEventListener("touchmove", onTouchMove);
       canvas.removeEventListener("touchend", onTouchEnd);
+      canvas.removeEventListener("touchcancel", onTouchCancel);
     };
-  }, [handleDragStart, handleDragMove, handleDragEnd]);
+  }, [handleDragStart, handleDragMove, handleDragEnd, resetTrace, draw]);
 
   useEffect(() => () => cancelAnimationFrame(animId.current), []);
 
@@ -364,7 +370,9 @@ export function SoccerCaptcha({
         }}
       />
       {status === "loading" && <p style={{ color: "#64748b", fontSize: 13 }}>Loading…</p>}
-      {status === "missed" && (
+      {status === "verifying" && <p role="status">Verifying...</p>}
+      {dragError && status === "ready" && <p role="status">{dragError}</p>}
+      {(status === "missed" || status === "error") && (
         <button onClick={onMissed} style={{
           padding: "10px 28px", background: "#3b82f6", color: "#fff",
           border: "none", borderRadius: 6, cursor: "pointer", fontSize: 14,
@@ -373,7 +381,7 @@ export function SoccerCaptcha({
         </button>
       )}
       {status === "error" && (
-        <p style={{ color: "#f87171", fontSize: 13 }}>Failed to load. Is the API running?</p>
+        <p style={{ color: "#f87171", fontSize: 13 }}>{verificationError || "Failed to load images. Please try again."}</p>
       )}
     </div>
   );
